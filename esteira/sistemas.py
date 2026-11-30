@@ -11,6 +11,7 @@ e 504 (efeito aplicado, resposta perdida):
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -54,6 +55,7 @@ Interpretar = Callable[[httpx.Response, int], str]
 Verificar = Callable[[int], Awaitable[str | None]]
 
 
+RODADAS_NUVEM = 30  # rodadas de consulta+remoção; cada DELETE já insiste até concluir
 _TRAVAS: dict[tuple[str, str, str], asyncio.Lock] = {}
 
 
@@ -62,17 +64,21 @@ class ClienteSistemas:
         self,
         base_url: str = config.SISTEMAS_URL,
         registrar: Registrador | None = None,
-        tentativas_criacao: int = 15,
-        tentativas_revogacao: int = 30,
+        tentativas_criacao: int | None = 30,
+        tentativas_revogacao: int | None = None,
         espera_inicial: float = 0.3,
         espera_maxima: float = 3.0,
+        prazo_sem_limite: float = 900.0,
     ) -> None:
+        """tentativas=None: repete até concluir (o desligamento "insiste até concluir"),
+        com uma proteção de prazo total de `prazo_sem_limite` segundos por operação."""
         self.base_url = base_url.rstrip("/")
         self.registrar = registrar
         self.tentativas_criacao = tentativas_criacao
         self.tentativas_revogacao = tentativas_revogacao
         self.espera_inicial = espera_inicial
         self.espera_maxima = espera_maxima
+        self.prazo_sem_limite = prazo_sem_limite
         self._http: httpx.AsyncClient | None = None
 
     async def __aenter__(self) -> ClienteSistemas:
@@ -125,14 +131,17 @@ class ClienteSistemas:
         metodo: str,
         caminho: str,
         recurso: str,
-        tentativas: int,
+        tentativas: int | None,
         interpretar: Interpretar,
         verificar: Verificar | None = None,
         **kwargs: Any,
     ) -> str:
         """Laço de retentativa com backoff exponencial; devolve o resultado interpretado."""
         ultimo_erro = "nenhuma tentativa"
-        for tentativa in range(1, tentativas + 1):
+        prazo = time.monotonic() + self.prazo_sem_limite
+        contador = itertools.count(1) if tentativas is None else range(1, tentativas + 1)
+        tentativa = 0
+        for tentativa in contador:
             if verificar is not None:
                 pronto = await verificar(tentativa)
                 if pronto is not None:
@@ -158,12 +167,14 @@ class ClienteSistemas:
                 return resultado
             ultimo_erro = evento["erro"] or "erro desconhecido"
             self._emitir(evento)
-            if tentativa < tentativas:
+            if tentativas is None and time.monotonic() >= prazo:
+                break
+            if tentativas is None or tentativa < tentativas:
                 await asyncio.sleep(self._espera(tentativa))
-        raise FalhaSistema(sistema, recurso, f"{ultimo_erro} (após {tentativas} tentativas)")
+        raise FalhaSistema(sistema, recurso, f"{ultimo_erro} (após {tentativa} tentativas)")
 
     async def _consultar(
-        self, sistema: str, caminho: str, recurso: str, tentativas: int, params: dict | None = None
+        self, sistema: str, caminho: str, recurso: str, tentativas: int | None, params: dict | None = None
     ) -> dict:
         """GET com retentativa; devolve o JSON da resposta."""
         dados: dict = {}
@@ -186,11 +197,11 @@ class ClienteSistemas:
 
     # Consultas de estado
 
-    async def _membros_chat(self, canal: str, email: str, tentativas: int) -> list[dict]:
+    async def _membros_chat(self, canal: str, email: str, tentativas: int | None) -> list[dict]:
         dados = await self._consultar("chat", f"/chat/canais/{_seg(canal)}/membros", canal, tentativas)
         return [r for r in dados.get("registros", []) if r.get("email") == email]
 
-    async def _atribuicoes_nuvem(self, email: str, tentativas: int, recurso: str = "*") -> list[dict]:
+    async def _atribuicoes_nuvem(self, email: str, tentativas: int | None, recurso: str = "*") -> list[dict]:
         dados = await self._consultar("nuvem", "/nuvem/papeis", recurso, tentativas, params={"email": email})
         return [a for a in dados.get("atribuicoes", []) if a.get("email") == email]
 
@@ -372,7 +383,7 @@ class ClienteSistemas:
         """Remove todas as atribuições da pessoa, repetindo a consulta até não sobrar nenhuma."""
         tentativas = self.tentativas_revogacao
         removidos: dict[str, str] = {}
-        for _ in range(tentativas):
+        for _ in range(RODADAS_NUVEM):
             atribuicoes = await self._atribuicoes_nuvem(email, tentativas)
             if not atribuicoes:
                 return [_item("nuvem", papel, resultado) for papel, resultado in removidos.items()]

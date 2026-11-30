@@ -55,7 +55,7 @@ flowchart TD
     juncao_desligamento --> concluir
 ```
 
-O grafo é montado em [`esteira/workflow.py`](esteira/workflow.py#L226) (`criar_workflow`).
+O grafo é montado em [`esteira/workflow.py`](esteira/workflow.py#L227) (`criar_workflow`).
 
 ### Nós e o motivo de cada um
 
@@ -63,8 +63,8 @@ O grafo é montado em [`esteira/workflow.py`](esteira/workflow.py#L226) (`criar_
 |---|---|---|
 | `carregar_diretorio` | código | Chama `listar_times` e `listar_cargos` no **servidor MCP** e guarda o catálogo no state. O catálogo vai pronto no prompt, e por isso o agente não precisa de ferramentas: são menos chamadas ao modelo (custo e cota) e não há o problema de resposta vazia depois de uma chamada de ferramenta. |
 | `montar_contexto` | código | Junta o catálogo, o texto do pedido e as perguntas e respostas trocadas com o RH. É a entrada do agente. |
-| `interpretar` | **agente** (`LlmAgent`, [`agente.py`](esteira/agente.py#L52)) | Converte o texto livre em `PedidoExtraido` (`output_schema`), com o tipo do pedido, a pessoa e, para time, cargo e nível, tanto o texto que o RH usou quanto o id do catálogo. A instrução manda deixar `null` o que não foi dito. Usa `temperature=0`, `include_contents="none"` (só vê a entrada montada) e retentativa HTTP para erros 429/5xx. |
-| `validar` | código ([`interpretacao.py`](esteira/interpretacao.py#L78)) | Confere cada valor **no diretório, pelo MCP** (`consultar_time`, `consultar_colaborador`) e no catálogo. Uma trava contra alucinação exige que o id escolhido pelo agente apareça no texto que o RH escreveu: "Jurídico" nunca vira "dados". Gera o e-mail e grava o pedido estruturado na trilha. Encaminha para `incompleto`, `reextrair` (quando o modelo devolve saída vazia, até 2 vezes), `admissao` ou `desligamento`. |
+| `interpretar` | **agente** (`LlmAgent`, [`agente.py`](esteira/agente.py#L53)) | Converte o texto livre em `PedidoExtraido` (`output_schema`), com o tipo do pedido, a pessoa e, para time, cargo e nível, tanto o texto que o RH usou quanto o id do catálogo. A instrução manda deixar `null` o que não foi dito. Usa `temperature=0`, `include_contents="none"` (só vê a entrada montada) e retentativa HTTP para erros 429/5xx. |
+| `validar` | código ([`interpretacao.py`](esteira/interpretacao.py#L106)) | Confere cada valor **no diretório, pelo MCP** (`consultar_time`, `consultar_colaborador`) e no catálogo. Duas travas contra valor inventado: (1) pessoa, time, cargo e nível só são aceitos se a menção devolvida pelo agente **aparece no que o RH escreveu** (pedido + respostas, comparados sem acento e sem flexão: "engenheira" ≈ "engenheiro", "plena" ≈ "pleno"); se o modelo "chutar" um nível que o texto não diz, o código pergunta ao RH ([`base_textual`/`_dito`](esteira/interpretacao.py#L35)); (2) o id do time escolhido precisa corresponder ao time mencionado: "Jurídico" nunca vira "dados". Gera o e-mail e grava o pedido estruturado na trilha. Encaminha para `incompleto`, `reextrair` (quando o modelo devolve saída vazia, até 2 vezes), `admissao` ou `desligamento`. |
 | `perguntar_rh` | código + `RequestInput` | Pausa o fluxo com uma pendência do tipo `dado_faltante`. Nada é criado antes da resposta. |
 | `registrar_resposta` | código | Acrescenta a pergunta e a resposta à conversa e volta para o agente. Esse laço se repete até os dados ficarem completos e válidos. |
 | `planejar_admissao` | código | **Política em código:** `calcular_acessos(time, nivel)` separa os acessos normais dos sensíveis e agrupa por sistema. |
@@ -79,7 +79,7 @@ O grafo é montado em [`esteira/workflow.py`](esteira/workflow.py#L226) (`criar_
 ### API, sessões e retomada
 
 - [`esteira/api.py`](esteira/api.py#L37) cria `App(root_agent=workflow, plugins=[AuditoriaPlugin()])` e `Runner` com `DatabaseSessionService` (SQLite em `var/esteira-sessoes.db`). Cada pedido é uma sessão, com `session_id = pedido_id`.
-- Uma chamada consome o `run_async` até o fim. Se sobra um `adk_request_input` sem resposta nos eventos da sessão ([`_pendencias_abertas`](esteira/api.py#L52)), o pedido fica `aguardando_resposta` e a pendência é o `interrupt_id` do ADK. Se o nó `concluir` rodou, o pedido fica `concluido`; qualquer outro caso vira `falhou`.
+- Uma chamada consome o `run_async` até o fim. Se sobra um `adk_request_input` sem resposta nos eventos da sessão ([`_pendencias_abertas`](esteira/api.py#L52)), o pedido fica `aguardando_resposta` e a pendência é o `interrupt_id` do ADK. Se o nó `concluir` rodou, o pedido fica `concluido`; qualquer outro caso vira `falhou`. O `GET /pedidos/{id}` espera a execução em curso terminar, então a `situacao` devolvida é sempre um dos três valores do contrato.
 - Para responder uma pendência, a API envia `FunctionResponse(id=pendencia_id, name="adk_request_input", response=...)` para a mesma sessão. O ADK reconstrói o progresso a partir dos eventos persistidos: os nós já concluídos não rodam de novo, e só o ramo pausado continua. Isso funciona também depois de reiniciar a API, como o passo 7 comprova.
 - O estado do pedido e a trilha ficam em `var/esteira.db`, gravados por [`repositorio.py`](esteira/repositorio.py) e [`auditoria.py`](esteira/auditoria.py).
 
@@ -103,30 +103,30 @@ Em todas as cinco garantias o modelo entra apenas como leitor do texto. O que el
 ### Garantia 1: quem decide acesso é a política
 
 - **Cálculo em código:** [`esteira/politica.py` → `calcular_acessos`](esteira/politica.py#L42) lê `dados/politica.json` a cada chamada, soma as camadas `todos`, `por_time[time]` e `por_nivel[nivel]`, remove repetições e marca os sensíveis a partir do bloco `sensiveis`.
-- **Ponto de uso no workflow:** [`esteira/workflow.py` → `planejar_admissao`](esteira/workflow.py#L102), o único lugar de onde sai a lista de acessos:
+- **Ponto de uso no workflow:** [`esteira/workflow.py` → `planejar_admissao`](esteira/workflow.py#L103), o único lugar de onde sai a lista de acessos:
   ```python
   acessos = politica.calcular_acessos(pedido["time"], pedido["nivel"])
   normais, sensiveis = politica.separar(acessos)
   ```
-- **Por que não depende do modelo:** o `PedidoExtraido` ([`agente.py`](esteira/agente.py#L20)) nem tem campo de acesso. O agente só devolve time, cargo e nível, e esses valores ainda passam por `validar` no diretório antes de chegar à política. Os ramos de provisionamento só recebem o `plano` produzido por esse nó de código.
+- **Por que não depende do modelo:** o `PedidoExtraido` ([`agente.py`](esteira/agente.py#L20)) nem tem campo de acesso. O agente só devolve time, cargo e nível, e esses valores ainda passam por `validar`, que exige que tenham sido escritos pelo RH e que existam no diretório, antes de chegar à política. Os ramos de provisionamento só recebem o `plano` produzido por esse nó de código.
 
 ### Garantia 2: nada sensível sem o gestor
 
-- **Ramo paralelo de aprovação:** [`esteira/workflow.py` → `aprovacao_gestor`](esteira/workflow.py#L147). Ele faz `yield RequestInput(...)` com o payload `{"tipo": "aprovacao", "gestor": ..., "acessos_sensiveis": ...}`. O gestor vem do diretório, via MCP, em `validar`.
-- **Os sensíveis nunca entram nos ramos normais:** `planejar_admissao` repassa a eles apenas os `normais`. [`provisionar_sensiveis`](esteira/workflow.py#L160) é o único nó que cria um acesso sensível, e só quando `decisao.get("aprovado") is True`. Com uma recusa, ele devolve `{"sensiveis": "recusados"}` e o pedido conclui normalmente.
-- **Retomada e 409:** em [`esteira/api.py` → `responder`](esteira/api.py#L132), a pendência é conferida pelo id e consumida **antes** de retomar ([linha 156](esteira/api.py#L156)). Por isso a mesma resposta enviada de novo recebe 409 e não muda nada. A sessão e a pendência estão em SQLite, e a pendência sobrevive ao reinício.
+- **Ramo paralelo de aprovação:** [`esteira/workflow.py` → `aprovacao_gestor`](esteira/workflow.py#L148). Ele faz `yield RequestInput(...)` com o payload `{"tipo": "aprovacao", "gestor": ..., "acessos_sensiveis": ...}`. O gestor vem do diretório, via MCP, em `validar`.
+- **Os sensíveis nunca entram nos ramos normais:** `planejar_admissao` repassa a eles apenas os `normais`. [`provisionar_sensiveis`](esteira/workflow.py#L161) é o único nó que cria um acesso sensível, e só quando `decisao.get("aprovado") is True`. Com uma recusa, ele devolve `{"sensiveis": "recusados"}` e o pedido conclui normalmente.
+- **Retomada e 409:** em [`esteira/api.py` → `responder`](esteira/api.py#L139), a pendência é conferida pelo id e consumida **antes** de retomar ([linha 163](esteira/api.py#L163)). Por isso a mesma resposta enviada de novo recebe 409 e não muda nada. A sessão e a pendência estão em SQLite, e a pendência sobrevive ao reinício.
 - **Por que não depende do modelo:** a aprovação é uma resposta humana estruturada (`{"aprovado": bool}`), validada pela API. O modelo não participa dessa etapa.
 
 ### Garantia 3: cada acesso acontece uma vez só
 
-O cliente fica em [`esteira/sistemas.py`](esteira/sistemas.py). O [`_tentar`](esteira/sistemas.py#L120) repete a chamada em 5xx, timeout e erro de conexão, com espera exponencial, e **antes de cada tentativa confere o estado real do sistema** (o `verificar`). A regra de cada sistema:
+O cliente fica em [`esteira/sistemas.py`](esteira/sistemas.py). O [`_tentar`](esteira/sistemas.py#L126) repete a chamada em 5xx, timeout e erro de conexão, com espera exponencial, e **antes de cada tentativa confere o estado real do sistema** (o `verificar`). A regra de cada sistema:
 
 | Sistema | Como evita duplicar | Trecho |
 |---|---|---|
-| E-mail | Consulta `GET /email/contas` antes do POST. Um 409 numa nova tentativa (depois de um 504 que já gravou) é sucesso. | [`_garantir_email`](esteira/sistemas.py#L224) |
-| GitHub | Consulta os membros antes do PUT; o PUT já é idempotente. | [`_garantir_github`](esteira/sistemas.py#L244) |
-| Chat | Consulta os membros antes de cada tentativa e envia `Idempotency-Key: esteira:{email}:{canal}`, **a mesma em toda tentativa**. Depois de um 504 que gravou, a nova tentativa recebe 200 com o registro anterior. | [`_garantir_chat`](esteira/sistemas.py#L264) |
-| Nuvem | Não tem chave de idempotência. Por isso faz `GET /nuvem/papeis?email=` **antes de todo POST** e só posta se o papel não existe. Isso cobre tanto o 503 (sem efeito) quanto o 504 (efeito aplicado). | [`_garantir_nuvem`](esteira/sistemas.py#L286) |
+| E-mail | Consulta `GET /email/contas` antes do POST. Um 409 numa nova tentativa (depois de um 504 que já gravou) é sucesso. | [`_garantir_email`](esteira/sistemas.py#L235) |
+| GitHub | Consulta os membros antes do PUT; o PUT já é idempotente. | [`_garantir_github`](esteira/sistemas.py#L255) |
+| Chat | Consulta os membros antes de cada tentativa e envia `Idempotency-Key: esteira:{email}:{canal}`, **a mesma em toda tentativa**. Depois de um 504 que gravou, a nova tentativa recebe 200 com o registro anterior. | [`_garantir_chat`](esteira/sistemas.py#L275) |
+| Nuvem | Não tem chave de idempotência. Por isso faz `GET /nuvem/papeis?email=` **antes de todo POST** e só posta se o papel não existe. Isso cobre tanto o 503 (sem efeito) quanto o 504 (efeito aplicado). | [`_garantir_nuvem`](esteira/sistemas.py#L297) |
 
 ```python
 async def verificar(tentativa: int) -> str | None:
@@ -138,7 +138,7 @@ async def verificar(tentativa: int) -> str | None:
 
 Outras proteções:
 
-- Uma trava por (sistema, pessoa, recurso) em [`garantir`](esteira/sistemas.py#L199) impede que duas tarefas intercalem a sequência consulta → POST.
+- Uma trava por (sistema, pessoa, recurso) em [`garantir`](esteira/sistemas.py#L210) impede que duas tarefas intercalem a sequência consulta → POST.
 - Se o cliente esgotar as tentativas, o `RetryConfig` do nó ([`workflow.py`](esteira/workflow.py#L33)) roda o nó de novo, o que é seguro porque toda escrita é precedida de conferência.
 - Nada é "criado e limpo depois": uma escrita duplicada nunca é enviada.
 
@@ -146,19 +146,19 @@ Outras proteções:
 
 ### Garantia 4: os quatro sistemas em paralelo
 
-- [`esteira/workflow.py` → `criar_workflow`](esteira/workflow.py#L251): a tupla `(n_plan_adm, (provisionar_email, provisionar_github, provisionar_chat, provisionar_nuvem, aprovacao_gestor), juncao_adm)` faz o fan-out para ramos paralelos e o `JoinNode` faz a junção. Com isso o pedido só conclui quando todos os ramos terminam.
+- [`esteira/workflow.py` → `criar_workflow`](esteira/workflow.py#L252): a tupla `(n_plan_adm, (provisionar_email, provisionar_github, provisionar_chat, provisionar_nuvem, aprovacao_gestor), juncao_adm)` faz o fan-out para ramos paralelos e o `JoinNode` faz a junção. Com isso o pedido só conclui quando todos os ramos terminam.
 - Dentro de um sistema, os itens vão em sequência; entre sistemas, as chamadas acontecem ao mesmo tempo. No `GET /admin/registro`, as escritas de sistemas diferentes aparecem com intervalos sobrepostos, já que cada uma leva ~800 ms.
-- O desligamento usa o mesmo padrão ([linha 256](esteira/workflow.py#L256)).
+- O desligamento usa o mesmo padrão ([linha 257](esteira/workflow.py#L257)).
 - **Por que não depende do modelo:** a topologia do grafo é fixa em código.
 
 ### Garantia 5: desligamento não deixa sobra
 
-- **Pessoa e alvo:** em `validar`, a pessoa é confirmada no diretório via `consultar_colaborador` (MCP) e o e-mail vem de lá. [`planejar_desligamento`](esteira/workflow.py#L183) monta o alvo com `times_github_da_politica()` e `canais_da_politica()` ([`politica.py`](esteira/politica.py#L91)), ou seja, **todos** os times e canais da política, inclusive os sensíveis (`infraestrutura`).
-- **Revogação por sistema** (em [`sistemas.py`](esteira/sistemas.py#L308)):
+- **Pessoa e alvo:** em `validar`, a pessoa é confirmada no diretório via `consultar_colaborador` (MCP) e o e-mail vem de lá. [`planejar_desligamento`](esteira/workflow.py#L184) monta o alvo com `times_github_da_politica()` e `canais_da_politica()` ([`politica.py`](esteira/politica.py#L91)), ou seja, **todos** os times e canais da política, inclusive os sensíveis (`infraestrutura`).
+- **Revogação por sistema** (em [`sistemas.py`](esteira/sistemas.py#L319)):
   - Cada sistema consulta antes de remover e só envia DELETE para recursos do e-mail da pessoa. Os acessos de outras pessoas nunca são tocados.
   - Na nuvem, `revogar_nuvem` repete consulta e remoção até não sobrar nenhuma atribuição.
   - Um 404 depois de um 504 conta como removido.
-  - A revogação tenta até 30 vezes por chamada, e o `RetryConfig` do nó soma mais uma camada. É o "insiste até concluir".
+  - A revogação **repete até concluir**: `tentativas_revogacao=None` em [`ClienteSistemas`](esteira/sistemas.py#L62) não tem limite de tentativas, só uma proteção de prazo de 15 min por operação. O `RetryConfig` do nó soma mais uma camada. Testado com o e-mail indisponível por 40 chamadas seguidas: o desligamento concluiu sem sobra.
 - **Por que não depende do modelo:** o modelo só identifica o nome. A confirmação de quem é a pessoa vem do diretório, e o que revogar vem da política.
 
 ### Trilha de auditoria

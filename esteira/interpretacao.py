@@ -2,11 +2,13 @@
 
 O agente pode errar ou inventar; aqui o código confere cada valor no diretório
 (servidor MCP) e, se faltar algo ou o valor não existir, devolve a pergunta ao RH
-em vez de chutar.
+em vez de chutar. Além disso, todo valor só é aceito se o RH de fato o escreveu:
+a menção devolvida pelo agente precisa aparecer no texto do pedido ou nas respostas.
 """
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,6 +20,26 @@ from esteira.identidade import gerar_email
 def _norm(texto: str) -> str:
     decomposto = unicodedata.normalize("NFKD", texto.strip().casefold())
     return "".join(c for c in decomposto if not unicodedata.combining(c))
+
+
+def _radical(palavra: str) -> str:
+    """Remove a flexão final (engenheira/engenheiro, plena/pleno, dados/dado)."""
+    return re.sub(r"[aoes]+$", "", palavra) if len(palavra) > 3 else palavra
+
+
+def radicais(texto: str) -> str:
+    """Texto normalizado (sem acento, minúsculo) reduzido a radicais separados por espaço."""
+    return " ".join(_radical(p) for p in re.findall(r"[a-z0-9]+", _norm(texto)))
+
+
+def base_textual(texto: str, conversa: list[dict[str, str]] | None) -> str:
+    """O que o RH escreveu: o pedido e as respostas (as perguntas, que citam o catálogo, ficam de fora)."""
+    return radicais(" \n ".join([texto, *(c["resposta"] for c in conversa or [])]))
+
+
+def _foi_dito(mencionado: str | None, base: str) -> bool:
+    r = radicais(mencionado or "")
+    return bool(r) and f" {r} " in f" {base} "
 
 
 async def carregar_catalogo() -> dict[str, Any]:
@@ -75,10 +97,17 @@ async def _conferir_time(id_: str | None, mencionado: str | None) -> tuple[dict 
     return None, None
 
 
-async def validar(extraido: dict[str, Any] | None, catalogo: dict[str, Any]) -> Validacao:
+def _dito(valor: Any, base: str) -> str | None:
+    """Menção aceita só se o RH a escreveu; caso contrário conta como não informada."""
+    texto = _texto(valor)
+    return texto if texto and _foi_dito(texto, base) else None
+
+
+async def validar(extraido: dict[str, Any] | None, catalogo: dict[str, Any], base: str) -> Validacao:
+    """`base` = base_textual(texto, conversa): trava contra valor inventado pelo modelo."""
     e = extraido or {}
     tipo = e.get("tipo") if e.get("tipo") in ("admissao", "desligamento") else None
-    pessoa = _texto(e.get("pessoa"))
+    pessoa = _dito(e.get("pessoa"), base)
     faltando: list[str] = []
     invalidos: list[str] = []
 
@@ -100,23 +129,25 @@ async def validar(extraido: dict[str, Any] | None, catalogo: dict[str, Any]) -> 
             )
         return _pergunta(pessoa, faltando, invalidos, catalogo)
 
-    time, problema_time = await _conferir_time(_texto(e.get("time")), _texto(e.get("time_mencionado")))
+    time_mencionado = _dito(e.get("time_mencionado"), base)
+    time, problema_time = (await _conferir_time(_texto(e.get("time")), time_mencionado)
+                           if time_mencionado else (None, None))
     if problema_time:
         invalidos.append(problema_time)
     elif not time and tipo == "admissao":
         faltando.append("o time")
 
     ids_cargos = {c["id"] for c in catalogo["cargos"]}
-    cargo, cargo_mencionado = _texto(e.get("cargo")), _texto(e.get("cargo_mencionado"))
-    if cargo not in ids_cargos:
+    cargo, cargo_mencionado = _texto(e.get("cargo")), _dito(e.get("cargo_mencionado"), base)
+    if not cargo_mencionado or cargo not in ids_cargos:
         cargo = None
         if cargo_mencionado:
             invalidos.append(f"o cargo \"{cargo_mencionado}\" não existe no diretório")
         else:
             faltando.append("o cargo")
 
-    nivel, nivel_mencionado = _texto(e.get("nivel")), _texto(e.get("nivel_mencionado"))
-    if nivel not in catalogo["niveis"]:
+    nivel, nivel_mencionado = _texto(e.get("nivel")), _dito(e.get("nivel_mencionado"), base)
+    if not nivel_mencionado or nivel not in catalogo["niveis"]:
         nivel = None
         if nivel_mencionado:
             invalidos.append(f"o nível \"{nivel_mencionado}\" não existe no diretório")

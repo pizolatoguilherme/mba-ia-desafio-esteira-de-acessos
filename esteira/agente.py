@@ -40,7 +40,8 @@ do RH completa ou corrige o pedido.
 Regras:
 - tipo: admissao (entrada, contratação) ou desligamento (saída, último dia).
 - pessoa: nome completo da pessoa que entra ou sai, como escrito.
-- Para time, cargo e nível preencha o campo *_mencionado com o texto que o RH usou e o campo
+- Para time, cargo e nível preencha o campo *_mencionado copiando literalmente o trecho que o RH
+  escreveu (o código confere que ele aparece no texto) e o campo
   sem sufixo com o id do catálogo que corresponde a ele. Ignore gênero e flexão
   (engenheira = engenheiro, plena = pleno, sênior = senior, júnior = junior).
 - Se o RH citou algo que não existe no catálogo, preencha *_mencionado e deixe o id null.

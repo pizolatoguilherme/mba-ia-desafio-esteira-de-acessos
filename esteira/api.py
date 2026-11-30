@@ -100,8 +100,15 @@ async def _executar(pedido_id: str, mensagem: types.Content) -> None:
         auditoria.registrar(pedido_id, "erro", {"mensagem": "workflow terminou sem concluir"})
 
 
+SITUACOES_DO_CONTRATO = ("aguardando_resposta", "concluido", "falhou")
+
+
 def _resposta(pedido_id: str, status: int = 200) -> JSONResponse:
-    return JSONResponse(repositorio.resposta_api(pedido_id), status_code=status)
+    corpo = repositorio.resposta_api(pedido_id)
+    # Estado interno (em_andamento) só sobra se o processo morreu no meio da execução.
+    if corpo["situacao"] not in SITUACOES_DO_CONTRATO:
+        corpo["situacao"] = "falhou"
+    return JSONResponse(corpo, status_code=status)
 
 
 def _exigir_pedido(pedido_id: str) -> dict[str, Any]:
@@ -163,7 +170,8 @@ async def responder(pedido_id: str, corpo: dict = Body(...)):
 @app.get("/pedidos/{pedido_id}")
 async def consultar(pedido_id: str):
     _exigir_pedido(pedido_id)
-    return _resposta(pedido_id)
+    async with _trava:  # espera a execução em curso: nunca expõe um estado intermediário
+        return _resposta(pedido_id)
 
 
 @app.get("/pedidos/{pedido_id}/trilha")

@@ -59,14 +59,15 @@ def montar_contexto(texto: str, catalogo: dict, conversa: list | None = None) ->
     return interpretacao.montar_mensagem(texto, conversa or [], catalogo)
 
 
-async def validar(node_input: Any, pedido_id: str, catalogo: dict, reextracoes: int = 0) -> Event:
+async def validar(node_input: Any, pedido_id: str, catalogo: dict, texto: str,
+                  conversa: list | None = None, reextracoes: int = 0) -> Event:
     """Confere a extração no diretório (MCP). Falta ou valor inexistente => pergunta ao RH."""
     extraido = _como_dict(node_input)
     if not extraido and reextracoes < MAX_REEXTRACOES:
         auditoria.registrar(pedido_id, "extracao_vazia", {"tentativa": reextracoes + 1})
         return Event(route="reextrair", state={"reextracoes": reextracoes + 1})
 
-    v = await interpretacao.validar(extraido, catalogo)
+    v = await interpretacao.validar(extraido, catalogo, interpretacao.base_textual(texto, conversa))
     auditoria.registrar(pedido_id, "pedido_estruturado", {
         "extraido_pelo_agente": extraido,
         "completo": v.completo,
