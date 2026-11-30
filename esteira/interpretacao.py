@@ -1,0 +1,161 @@
+"""Conferência determinística do pedido extraído pelo agente, sempre via MCP.
+
+O agente pode errar ou inventar; aqui o código confere cada valor no diretório
+(servidor MCP) e, se faltar algo ou o valor não existir, devolve a pergunta ao RH
+em vez de chutar.
+"""
+
+from __future__ import annotations
+
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any
+
+from esteira import diretorio
+from esteira.identidade import gerar_email
+
+
+def _norm(texto: str) -> str:
+    decomposto = unicodedata.normalize("NFKD", texto.strip().casefold())
+    return "".join(c for c in decomposto if not unicodedata.combining(c))
+
+
+async def carregar_catalogo() -> dict[str, Any]:
+    """Times, cargos e níveis válidos, lidos pelo MCP."""
+    times = await diretorio.listar_times()
+    cargos = await diretorio.listar_cargos()
+    return {
+        "times": [{"id": t["id"], "nome": t["nome"]} for t in times],
+        "cargos": cargos["cargos"],
+        "niveis": cargos["niveis"],
+    }
+
+
+def montar_mensagem(texto: str, conversa: list[dict[str, str]], catalogo: dict[str, Any]) -> str:
+    """Texto entregue ao agente: catálogo + pedido + perguntas e respostas do RH."""
+    linhas = ["CATÁLOGO"]
+    linhas.append("times: " + "; ".join(f"{t['id']} ({t['nome']})" for t in catalogo["times"]))
+    linhas.append("cargos: " + "; ".join(f"{c['id']} ({c['nome']})" for c in catalogo["cargos"]))
+    linhas.append("niveis: " + ", ".join(catalogo["niveis"]))
+    linhas += ["", "PEDIDO", texto]
+    for item in conversa:
+        linhas += ["", f"PERGUNTA AO RH: {item['pergunta']}", f"RESPOSTA DO RH: {item['resposta']}"]
+    return "\n".join(linhas)
+
+
+@dataclass
+class Validacao:
+    completo: bool
+    pedido: dict[str, Any] = field(default_factory=dict)   # objeto "pedido" do contrato
+    email: str | None = None
+    gestor: dict[str, Any] | None = None
+    problemas: list[str] = field(default_factory=list)
+    mensagem: str | None = None                             # pergunta ao RH
+
+    def as_dict(self) -> dict[str, Any]:
+        return self.__dict__.copy()
+
+
+def _texto(valor: Any) -> str | None:
+    return valor.strip() if isinstance(valor, str) and valor.strip() else None
+
+
+async def _conferir_time(id_: str | None, mencionado: str | None) -> tuple[dict | None, str | None]:
+    """Devolve (time, problema). O id escolhido pelo agente precisa bater com o que o RH escreveu."""
+    if id_:
+        time = await diretorio.consultar_time(id_)
+        if time and (not mencionado or _norm(time["id"]) in _norm(mencionado)
+                     or _norm(time["nome"]) in _norm(mencionado)):
+            return time, None
+    if mencionado:
+        time = await diretorio.consultar_time(mencionado)
+        if time:
+            return time, None
+        return None, f"o time \"{mencionado}\" não existe no diretório"
+    return None, None
+
+
+async def validar(extraido: dict[str, Any] | None, catalogo: dict[str, Any]) -> Validacao:
+    e = extraido or {}
+    tipo = e.get("tipo") if e.get("tipo") in ("admissao", "desligamento") else None
+    pessoa = _texto(e.get("pessoa"))
+    faltando: list[str] = []
+    invalidos: list[str] = []
+
+    if not tipo:
+        faltando.append("se o pedido é de admissão ou de desligamento")
+    if not pessoa:
+        faltando.append("o nome completo da pessoa")
+
+    if tipo == "desligamento":
+        colaborador = await diretorio.consultar_colaborador(pessoa) if pessoa else None
+        if pessoa and (not colaborador or colaborador.get("situacao") != "ativo"):
+            invalidos.append(f"não encontrei \"{pessoa}\" entre os colaboradores ativos do diretório")
+        if not faltando and not invalidos:
+            return Validacao(
+                completo=True,
+                pedido={"tipo": tipo, "pessoa": colaborador["nome"], "time": colaborador["time"],
+                        "cargo": colaborador["cargo"], "nivel": colaborador["nivel"]},
+                email=colaborador["email"],
+            )
+        return _pergunta(pessoa, faltando, invalidos, catalogo)
+
+    time, problema_time = await _conferir_time(_texto(e.get("time")), _texto(e.get("time_mencionado")))
+    if problema_time:
+        invalidos.append(problema_time)
+    elif not time and tipo == "admissao":
+        faltando.append("o time")
+
+    ids_cargos = {c["id"] for c in catalogo["cargos"]}
+    cargo, cargo_mencionado = _texto(e.get("cargo")), _texto(e.get("cargo_mencionado"))
+    if cargo not in ids_cargos:
+        cargo = None
+        if cargo_mencionado:
+            invalidos.append(f"o cargo \"{cargo_mencionado}\" não existe no diretório")
+        else:
+            faltando.append("o cargo")
+
+    nivel, nivel_mencionado = _texto(e.get("nivel")), _texto(e.get("nivel_mencionado"))
+    if nivel not in catalogo["niveis"]:
+        nivel = None
+        if nivel_mencionado:
+            invalidos.append(f"o nível \"{nivel_mencionado}\" não existe no diretório")
+        else:
+            faltando.append("o nível")
+
+    email = None
+    if pessoa:
+        try:
+            email = gerar_email(pessoa)
+        except ValueError:
+            faltando.append("o nome e o sobrenome da pessoa")
+
+    if tipo == "admissao" and not faltando and not invalidos:
+        return Validacao(
+            completo=True,
+            pedido={"tipo": tipo, "pessoa": pessoa, "time": time["id"], "cargo": cargo, "nivel": nivel},
+            email=email,
+            gestor=time["gestor"],
+        )
+    return _pergunta(pessoa, faltando, invalidos, catalogo)
+
+
+def _pergunta(pessoa: str | None, faltando: list[str], invalidos: list[str], catalogo: dict) -> Validacao:
+    quem = f" do(a) {pessoa}" if pessoa else ""
+    partes: list[str] = []
+    if invalidos:
+        frase = "; ".join(invalidos)
+        partes.append(frase[0].upper() + frase[1:] + ".")
+    if faltando:
+        if faltando == ["o time"]:
+            partes.append(f"Qual é o time{quem}?")
+        else:
+            partes.append(f"Preciso saber{(' ' + quem.strip()) if quem else ''}: " + ", ".join(faltando) + ".")
+    elif invalidos:
+        partes.append("Pode informar o valor correto?")
+    partes.append(
+        "Times: " + ", ".join(t["nome"] for t in catalogo["times"])
+        + ". Cargos: " + ", ".join(c["nome"] for c in catalogo["cargos"])
+        + ". Níveis: " + ", ".join(catalogo["niveis"]) + "."
+    )
+    return Validacao(completo=False, problemas=invalidos + faltando, mensagem=" ".join(partes))
