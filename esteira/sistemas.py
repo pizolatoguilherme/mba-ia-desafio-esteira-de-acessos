@@ -314,6 +314,11 @@ class ClienteSistemas:
             json={"email": email, "papel": papel},
         )
 
+    async def conta_existe(self, email: str) -> bool:
+        """A conta de e-mail já existe? (usada para detectar homônimos antes de criar)."""
+        dados = await self._consultar("email", "/email/contas", "conta", self.tentativas_criacao)
+        return email in dados.get("contas", [])
+
     # Revogação
 
     async def revogar_email(self, email: str) -> list[dict]:

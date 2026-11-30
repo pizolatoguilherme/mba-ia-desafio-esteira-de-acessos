@@ -79,9 +79,43 @@ async def validar(node_input: Any, pedido_id: str, catalogo: dict, texto: str,
         return Event(route="incompleto", output={"mensagem": v.mensagem},
                      state={"ultima_pergunta": v.mensagem, "reextracoes": 0})
 
+    email = v.email
+    if v.pedido["tipo"] == "admissao":
+        resolucao = await _resolver_homonimo(pedido_id, v.pedido["pessoa"], email, conversa)
+        if isinstance(resolucao, Event):
+            return resolucao
+        email = resolucao
+
     repositorio.atualizar(pedido_id, pedido=v.pedido)
-    estado = {"pedido": v.pedido, "email": v.email, "gestor": v.gestor}
+    estado = {"pedido": v.pedido, "email": email, "gestor": v.gestor}
     return Event(route=v.pedido["tipo"], output=estado, state=estado)
+
+
+async def _resolver_homonimo(pedido_id: str, pessoa: str, email: str, conversa: list | None) -> str | Event:
+    """Homônimo: a regra do e-mail daria um endereço que já é de outra pessoa.
+
+    Nada é criado na conta alheia: o fluxo pergunta ao RH, que informa o e-mail a usar
+    ou cancela. Consulta só o estado ao vivo (diretório via MCP + sistema de e-mail).
+    """
+    async with _cliente(pedido_id) as cliente:
+        dono = await interpretacao.dono_do_email(email, await cliente.conta_existe(email))
+        if not dono:
+            return email
+        auditoria.registrar(pedido_id, "colisao_de_email", {"email": email, "dono": dono})
+        if interpretacao.rh_cancelou(conversa):
+            auditoria.registrar(pedido_id, "pedido_cancelado_pelo_rh", {"motivo": "mesma pessoa", "email": email})
+            return Event(route="cancelado", output={"cancelado": True})
+        alternativo = interpretacao.email_do_rh(conversa)
+        if alternativo and alternativo != email:
+            dono_alt = await interpretacao.dono_do_email(alternativo, await cliente.conta_existe(alternativo))
+            if not dono_alt:
+                auditoria.registrar(pedido_id, "email_definido_pelo_rh",
+                                    {"email_da_regra": email, "email_usado": alternativo})
+                return alternativo
+            email, dono = alternativo, dono_alt
+    mensagem = interpretacao.mensagem_colisao(pessoa, email, dono)
+    return Event(route="incompleto", output={"mensagem": mensagem},
+                 state={"ultima_pergunta": mensagem, "reextracoes": 0})
 
 
 def perguntar_rh(node_input: dict):
@@ -246,6 +280,7 @@ def criar_workflow() -> Workflow:
                 "reextrair": n_montar,
                 "admissao": n_plan_adm,
                 "desligamento": n_plan_desl,
+                "cancelado": n_concluir,
             }),
             (n_perguntar, n_registrar, n_montar),
             # Garantia 4: os quatro sistemas em ramos paralelos + o ramo da aprovação.

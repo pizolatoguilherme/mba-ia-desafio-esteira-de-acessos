@@ -171,6 +171,39 @@ async def validar(extraido: dict[str, Any] | None, catalogo: dict[str, Any], bas
     return _pergunta(pessoa, faltando, invalidos, catalogo)
 
 
+# ---------------------------------------------------------------- homônimos
+
+_EMAIL_NIMBUS = re.compile(r"\b([a-z0-9]+(?:\.[a-z0-9]+)*@nimbus\.dev)\b")
+
+
+def email_do_rh(conversa: list[dict[str, str]] | None) -> str | None:
+    """E-mail escrito explicitamente pelo RH na última resposta (regex, sem modelo)."""
+    if not conversa:
+        return None
+    achado = _EMAIL_NIMBUS.search(_norm(conversa[-1]["resposta"]))
+    return achado.group(1) if achado else None
+
+
+def rh_cancelou(conversa: list[dict[str, str]] | None) -> bool:
+    return bool(conversa) and "cancel" in _norm(conversa[-1]["resposta"])
+
+
+async def dono_do_email(email: str, conta_existe: bool) -> str | None:
+    """Quem já usa o endereço: colaborador no diretório (MCP) ou conta no sistema de e-mail."""
+    colaborador = await diretorio.consultar_colaborador(email)
+    if colaborador:
+        return f"{colaborador['nome']} (time {colaborador['time']}, {colaborador['situacao']} no diretório)"
+    if conta_existe:
+        return "uma conta já existente no sistema de e-mail"
+    return None
+
+
+def mensagem_colisao(pessoa: str, email: str, dono: str) -> str:
+    return (f"O e-mail {email}, gerado pela regra para {pessoa}, já está em uso por {dono}. "
+            "Nada foi criado. Se for outra pessoa, responda com o e-mail que ela deve receber "
+            "(ex.: nome.sobrenome2@nimbus.dev); se for a mesma pessoa, responda \"cancelar\".")
+
+
 def _pergunta(pessoa: str | None, faltando: list[str], invalidos: list[str], catalogo: dict) -> Validacao:
     quem = f" do(a) {pessoa}" if pessoa else ""
     partes: list[str] = []
