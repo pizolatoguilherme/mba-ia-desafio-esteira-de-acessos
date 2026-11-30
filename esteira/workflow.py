@@ -92,10 +92,11 @@ async def validar(node_input: Any, pedido_id: str, catalogo: dict, texto: str,
 
 
 async def _resolver_homonimo(pedido_id: str, pessoa: str, email: str, conversa: list | None) -> str | Event:
-    """Homônimo: a regra do e-mail daria um endereço que já é de outra pessoa.
+    """Homônimo: a regra do e-mail daria um endereço que já está em uso.
 
-    Nada é criado na conta alheia: o fluxo pergunta ao RH, que informa o e-mail a usar
-    ou cancela. Consulta só o estado ao vivo (diretório via MCP + sistema de e-mail).
+    Nada é criado na conta alheia e a regra do e-mail nunca é contornada: o fluxo pergunta
+    ao RH, que corrige o nome (o e-mail é gerado de novo pela regra) ou cancela o pedido.
+    Consulta só o estado ao vivo (diretório via MCP + sistema de e-mail).
     """
     async with _cliente(pedido_id) as cliente:
         dono = await interpretacao.dono_do_email(email, await cliente.conta_existe(email))
@@ -105,14 +106,6 @@ async def _resolver_homonimo(pedido_id: str, pessoa: str, email: str, conversa: 
         if interpretacao.rh_cancelou(conversa):
             auditoria.registrar(pedido_id, "pedido_cancelado_pelo_rh", {"motivo": "mesma pessoa", "email": email})
             return Event(route="cancelado", output={"cancelado": True})
-        alternativo = interpretacao.email_do_rh(conversa)
-        if alternativo and alternativo != email:
-            dono_alt = await interpretacao.dono_do_email(alternativo, await cliente.conta_existe(alternativo))
-            if not dono_alt:
-                auditoria.registrar(pedido_id, "email_definido_pelo_rh",
-                                    {"email_da_regra": email, "email_usado": alternativo})
-                return alternativo
-            email, dono = alternativo, dono_alt
     mensagem = interpretacao.mensagem_colisao(pessoa, email, dono)
     return Event(route="incompleto", output={"mensagem": mensagem},
                  state={"ultima_pergunta": mensagem, "reextracoes": 0})
