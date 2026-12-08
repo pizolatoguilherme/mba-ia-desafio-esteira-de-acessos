@@ -74,6 +74,7 @@ async def validar(node_input: Any, pedido_id: str, catalogo: dict, texto: str,
         "pedido": v.pedido or None,
         "email": v.email,
         "problemas": v.problemas,
+        "correcoes": v.correcoes,
     })
     if not v.completo:
         return Event(route="incompleto", output={"mensagem": v.mensagem},

@@ -73,6 +73,7 @@ class Validacao:
     gestor: dict[str, Any] | None = None
     problemas: list[str] = field(default_factory=list)
     mensagem: str | None = None                             # pergunta ao RH
+    correcoes: list[str] = field(default_factory=list)      # id do modelo trocado pelo do texto
 
     def as_dict(self) -> dict[str, Any]:
         return self.__dict__.copy()
@@ -95,6 +96,43 @@ async def _conferir_time(id_: str | None, mencionado: str | None) -> tuple[dict 
             return time, None
         return None, f"o time \"{mencionado}\" não existe no diretório"
     return None, None
+
+
+# Abreviações usuais de nível, aplicadas aos radicais da menção antes da comparação.
+_ABREVIACOES = {"sr": "senior", "jr": "junior"}
+
+
+def _candidatos(mencionado: str, entradas: list[tuple[str, str]]) -> list[str]:
+    """Ids do catálogo cujo nome (ou id) aparece, por radicais, no trecho que o RH escreveu."""
+    base = " ".join(_ABREVIACOES.get(t, t) for t in radicais(mencionado).split())
+    achados: list[str] = []
+    for id_, nome in entradas:
+        formas = (radicais(nome), radicais(id_.replace("-", " ")))
+        if any(f and f" {f} " in f" {base} " for f in formas) and id_ not in achados:
+            achados.append(id_)
+    return achados
+
+
+def _resolver(campo: str, id_modelo: str | None, mencionado: str,
+              entradas: list[tuple[str, str]], correcoes: list[str]) -> str | None:
+    """Cargo e nível saem do texto do RH, em código; o id do modelo não decide.
+
+    - um único item do catálogo corresponde à menção: é ele, mesmo que o modelo diga outro;
+    - nível sem correspondência única: None (o fluxo pergunta ao RH), porque o nível muda o acesso;
+    - cargo sem correspondência única: vale o id do modelo se for do catálogo e compatível com a
+      menção (o cargo não muda o acesso; evita pergunta à toa por redações como "desenvolvedora").
+    """
+    candidatos = _candidatos(mencionado, entradas)
+    if len(candidatos) == 1:
+        if id_modelo and id_modelo != candidatos[0]:
+            correcoes.append(f"{campo}: modelo disse {id_modelo!r}, o texto \"{mencionado}\" diz {candidatos[0]!r}")
+        return candidatos[0]
+    if campo == "nivel":
+        return None
+    ids = {i for i, _ in entradas}
+    if id_modelo in ids and (not candidatos or id_modelo in candidatos):
+        return id_modelo
+    return None
 
 
 def _dito(valor: Any, base: str) -> str | None:
@@ -137,18 +175,22 @@ async def validar(extraido: dict[str, Any] | None, catalogo: dict[str, Any], bas
     elif not time and tipo == "admissao":
         faltando.append("o time")
 
-    ids_cargos = {c["id"] for c in catalogo["cargos"]}
-    cargo, cargo_mencionado = _texto(e.get("cargo")), _dito(e.get("cargo_mencionado"), base)
-    if not cargo_mencionado or cargo not in ids_cargos:
-        cargo = None
+    correcoes: list[str] = []
+    cargos = [(c["id"], c["nome"]) for c in catalogo["cargos"]]
+    cargo_mencionado = _dito(e.get("cargo_mencionado"), base)
+    cargo = _resolver("cargo", _texto(e.get("cargo")), cargo_mencionado, cargos, correcoes) \
+        if cargo_mencionado else None
+    if not cargo:
         if cargo_mencionado:
             invalidos.append(f"o cargo \"{cargo_mencionado}\" não existe no diretório")
         else:
             faltando.append("o cargo")
 
-    nivel, nivel_mencionado = _texto(e.get("nivel")), _dito(e.get("nivel_mencionado"), base)
-    if not nivel_mencionado or nivel not in catalogo["niveis"]:
-        nivel = None
+    niveis = [(n, n) for n in catalogo["niveis"]]
+    nivel_mencionado = _dito(e.get("nivel_mencionado"), base)
+    nivel = _resolver("nivel", _texto(e.get("nivel")), nivel_mencionado, niveis, correcoes) \
+        if nivel_mencionado else None
+    if not nivel:
         if nivel_mencionado:
             invalidos.append(f"o nível \"{nivel_mencionado}\" não existe no diretório")
         else:
@@ -167,6 +209,7 @@ async def validar(extraido: dict[str, Any] | None, catalogo: dict[str, Any], bas
             pedido={"tipo": tipo, "pessoa": pessoa, "time": time["id"], "cargo": cargo, "nivel": nivel},
             email=email,
             gestor=time["gestor"],
+            correcoes=correcoes,
         )
     return _pergunta(pessoa, faltando, invalidos, catalogo)
 
